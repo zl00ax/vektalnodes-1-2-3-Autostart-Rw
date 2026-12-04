@@ -77,12 +77,12 @@
 
 ---
 
-### 4. `VEKTAL_ACCOUNTS` 完整配置示例（涵盖各协议写法）
+### 4. `VEKTAL_ACCOUNTS` 完整配置示例
 
 ```json
 [
   {
-    "name": "账号1-VLESS-Reality",
+    "name": "账号1-SG",
     "username": "user1@example.com",
     "password": "your_password_1",
     "server_id": "ec718ee5",
@@ -91,7 +91,7 @@
     "node": "vless://uuid-here@sg.example.com:443?security=reality&sni=[www.microsoft.com](https://www.microsoft.com)&fp=chrome&pbk=public_key_here&sid=short_id_here&type=tcp&flow=xtls-rprx-vision#SG-Node"
   },
   {
-    "name": "账号2-Hysteria2",
+    "name": "账号2-JP",
     "username": "user2@example.com",
     "password": "your_password_2",
     "server_id": "",
@@ -100,35 +100,31 @@
     "node": "hy2://password-here@jp.example.com:443?sni=jp.example.com&insecure=0#JP-Node"
   },
   {
-    "name": "账号3-VMess",
+    "name": "账号3-US",
     "username": "user3@example.com",
     "password": "your_password_3",
     "server_id": "",
     "timezone": "America/Los_Angeles",
     "locale": "en-US",
     "node": "vmess://eyJ2IjoiMiIsInBzIjoiVVMiLCJhZGQiOiJ1cy5leGFtcGxlLmNvbSIsInBvcnQiOiI0NDMiLCJpZCI6InV1aWQiLCJhaWQiOiIwIiwibmV0Ijoid3MiLCJ0eXBlIjoibm9uZSIsImhvc3QiOiJ1cy5leGFtcGxlLmNvbSIsInBhdGgiOiIvd3MiLCJ0bHMiOiJ0bHMifQ=="
-  },
-  {
-    "name": "账号4-原生sing-box配置",
-    "username": "user4@example.com",
-    "password": "your_password_4",
-    "server_id": "",
-    "timezone": "Europe/Frankfurt",
-    "locale": "en-US",
-    "node": {
-      "type": "vless",
-      "tag": "proxy",
-      "server": "de.example.com",
-      "server_port": 443,
-      "uuid": "uuid-here",
-      "tls": {
-        "enabled": true,
-        "server_name": "de.example.com"
-      }
-    }
   }
 ]
 ```
+
+> **提示**：填写入 GitHub Secret 前，建议先用 JSON 校验工具检查语法（注意最后一项后面不要多逗号）。
+
+---
+
+### 5. 支持的代理节点协议与参数
+
+| 协议前缀 | 支持参数 |
+| :--- | :--- |
+| `vless://` | `flow`、`security` (`none`/`tls`/`reality`)、`sni`、`host`、`fp`、`pbk`、`sid`、`allowInsecure`、`type` (`tcp`/`ws`/`grpc`)、`path`、`serviceName` |
+| `vmess://` | 标准 Base64 JSON：`add`、`port`、`id`、`aid`、`scy`、`tls`、`sni`、`host`、`allowInsecure`、`net` (`tcp`/`ws`/`grpc`)、`path` |
+| `hy2://` / `hysteria2://` | `sni`、`insecure`、`obfs=salamander`、`obfs-password` |
+| `trojan://` | `sni`、`allowInsecure`、`type=ws`、`path`、`host` |
+
+---
 
 > **提示**：填写入 GitHub Secret 前，建议先用 JSON 校验工具检查语法（注意最后一项后面不要多逗号）。
 
