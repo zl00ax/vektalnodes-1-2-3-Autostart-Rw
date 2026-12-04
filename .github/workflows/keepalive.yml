@@ -1,0 +1,51 @@
+name: VektalNodes KeepAlive
+
+on:
+  schedule:
+    # UTC 01:17 和 13:17（对应北京时间 09:17 和 21:17），配合脚本内 1~8 分钟随机延迟
+    - cron: '17 1,13 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_jitter:
+        description: '手动运行时跳过随机等待 (true/false)'
+        required: false
+        default: 'true'
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install sing-box (latest linux-amd64)
+        run: |
+          SB_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | grep -oE 'https://[^"]+linux-amd64\.tar\.gz' | head -n 1)
+          curl -L "$SB_URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz
+          sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          sing-box version
+
+      - name: Install Python dependencies & Patchright Chromium
+        run: |
+          pip install -r requirements.txt
+          patchright install chromium
+          patchright install-deps chromium
+
+      - name: Run VektalNodes KeepAlive
+        env:
+          VEKTAL_ACCOUNTS: ${{ secrets.VEKTAL_ACCOUNTS }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          SKIP_JITTER: ${{ github.event.inputs.skip_jitter || 'false' }}
+        run: |
+          python main.py
