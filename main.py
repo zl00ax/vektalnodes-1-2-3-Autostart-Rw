@@ -4,7 +4,7 @@ import random
 import time
 from datetime import datetime, timezone, timedelta
 
-from proxy_manager import SingBoxProxy, get_public_ip
+from proxy_manager import SingBoxProxy, get_public_ip, get_ip_subnet
 from browser_worker import run_account_check
 from notifier import send_telegram_report, esc
 
@@ -20,12 +20,36 @@ def mask_ip(ip: str) -> str:
     return ip[:8] + "***"
 
 
+def _env_int(key: str, default: int, min_val: int = 0) -> int:
+    raw = os.environ.get(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(min_val, int(raw))
+    except ValueError:
+        return default
+
+
+def _env_bool(key: str, default: bool) -> bool:
+    raw = os.environ.get(key, "").strip().lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 def main():
     raw_accounts = os.environ.get("VEKTAL_ACCOUNTS", "").strip()
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
-    skip_jitter = os.environ.get("SKIP_JITTER", "false").lower() == "true"
-    notify_only_on_action = os.environ.get("NOTIFY_ONLY_ON_ACTION", "false").lower() == "true"
+    skip_jitter = _env_bool("SKIP_JITTER", False)
+    notify_only_on_action = _env_bool("NOTIFY_ONLY_ON_ACTION", False)
+
+    jitter_min = _env_int("JITTER_MIN", 60)
+    jitter_max = max(jitter_min, _env_int("JITTER_MAX", 480))
+    gap_min = _env_int("ACCOUNT_GAP_MIN", 45)
+    gap_max = max(gap_min, _env_int("ACCOUNT_GAP_MAX", 120))
+    strict_subnet_check = _env_bool("STRICT_SUBNET_CHECK", True)
+    strict_asn_check = _env_bool("STRICT_ASN_CHECK", False)
 
     if not raw_accounts:
         raise SystemExit("环境变量 VEKTAL_ACCOUNTS 未配置")
@@ -34,8 +58,8 @@ def main():
     if not isinstance(accounts, list) or not accounts:
         raise SystemExit("VEKTAL_ACCOUNTS 必须是非空 JSON 数组")
 
-    if not skip_jitter:
-        delay = random.randint(60, 480)
+    if not skip_jitter and jitter_max > 0:
+        delay = random.randint(jitter_min, jitter_max)
         print(f"INFO | 风控随机抖动：等待 {delay} 秒后开始执行...", flush=True)
         time.sleep(delay)
 
@@ -44,9 +68,11 @@ def main():
 
     random.shuffle(accounts)
     used_exit_ips: set[str] = set()
-    now_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
+    used_subnets: dict[str, str] = {}
+    used_asns: dict[str, str] = {}
 
     for idx, acc in enumerate(accounts):
+        now_str = datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S (UTC+8)")
         acc_name = acc.get("name") or acc.get("username") or acc.get("email") or f"Account-{idx+1}"
         node = acc.get("node")
 
@@ -64,15 +90,45 @@ def main():
         proxy = SingBoxProxy(node_config=node, direct_ip=direct_ip)
         try:
             exit_ip = proxy.start()
+            ip_info = proxy.ip_info
+            subnet = get_ip_subnet(exit_ip)
+            asn = (ip_info.get("asn") or "").strip()
+            country = (ip_info.get("country") or "").strip()
 
             if exit_ip in used_exit_ips:
                 raise RuntimeError(
                     f"风控拦截：出口 IP ({mask_ip(exit_ip)}) 与其他账号重复，已中止本次登录"
                 )
-            used_exit_ips.add(exit_ip)
 
-            print(f"INFO | {acc_name} | sing-box 代理就绪，出口 IP: {mask_ip(exit_ip)}", flush=True)
-            results = run_account_check(acc, proxy_url=proxy.http_proxy_url, exit_ip=exit_ip)
+            if strict_subnet_check and subnet in used_subnets:
+                raise RuntimeError(
+                    f"风控拦截：出口网段 ({subnet}) 与账号 {used_subnets[subnet]} 属于同一子网，存在关联风险，已中止本次登录"
+                )
+
+            if asn and asn in used_asns:
+                warn_text = (
+                    f"出口 ASN ({asn}) 与账号 {used_asns[asn]} 相同，建议更换不同机房/运营商的落地节点以降低关联风险"
+                )
+                if strict_asn_check:
+                    raise RuntimeError(f"风控拦截：{warn_text}")
+                print(f"WARN | {acc_name} | {warn_text}", flush=True)
+
+            used_exit_ips.add(exit_ip)
+            used_subnets[subnet] = acc_name
+            if asn:
+                used_asns[asn] = acc_name
+
+            geo_tag = " / ".join(x for x in [country, asn] if x) or "未知地区"
+            print(
+                f"INFO | {acc_name} | sing-box 代理就绪，出口 IP: {mask_ip(exit_ip)} | 地区/ASN: {geo_tag}",
+                flush=True,
+            )
+            results = run_account_check(
+                acc,
+                proxy_url=proxy.http_proxy_url,
+                exit_ip=exit_ip,
+                ip_info=ip_info,
+            )
 
             for r in results:
                 print(f"INFO | {acc_name} | 服务器 {r.server_id} 最终结果: {r.status} - {r.message}", flush=True)
@@ -88,7 +144,7 @@ def main():
                     f"<b>{icon} VektalNodes 巡检报告</b>\n"
                     f"账号: <code>{esc(r.account_name)}</code>\n"
                     f"服务器: <code>{esc(r.server_id)}</code>\n"
-                    f"出口IP: <code>{esc(mask_ip(r.exit_ip))}</code>\n"
+                    f"出口IP: <code>{esc(mask_ip(r.exit_ip))}</code> ({esc(geo_tag)})\n"
                     f"状态: <b>{esc(r.status)}</b>\n"
                     f"详情: {esc(r.message)}\n"
                     f"时间: {now_str}"
@@ -107,8 +163,8 @@ def main():
         finally:
             proxy.stop()
 
-        if idx < len(accounts) - 1:
-            gap = random.randint(20, 45)
+        if idx < len(accounts) - 1 and gap_max > 0:
+            gap = random.randint(gap_min, gap_max)
             print(f"INFO | 账号冷却等待 {gap} 秒...", flush=True)
             time.sleep(gap)
 
