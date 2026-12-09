@@ -25,6 +25,7 @@ def main():
     tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
     tg_chat_id = os.environ.get("TG_CHAT_ID", "").strip()
     skip_jitter = os.environ.get("SKIP_JITTER", "false").lower() == "true"
+    notify_only_on_action = os.environ.get("NOTIFY_ONLY_ON_ACTION", "false").lower() == "true"
 
     if not raw_accounts:
         raise SystemExit("环境变量 VEKTAL_ACCOUNTS 未配置")
@@ -75,10 +76,12 @@ def main():
 
             for r in results:
                 print(f"INFO | {acc_name} | 服务器 {r.server_id} 最终结果: {r.status} - {r.message}", flush=True)
+                if notify_only_on_action and r.status == "ONLINE":
+                    continue
                 icon = {
                     "ONLINE": "✅",
                     "STARTED": "🚀",
-                    "RENEWED": "🔄",
+                    "RENEWED": "🎉",
                     "FAILED": "❌",
                 }.get(r.status, "ℹ️")
                 caption = (
