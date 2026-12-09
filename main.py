@@ -75,7 +75,12 @@ def main():
 
             for r in results:
                 print(f"INFO | {acc_name} | 服务器 {r.server_id} 最终结果: {r.status} - {r.message}", flush=True)
-                icon = {"ONLINE": "✅", "STARTED": "🚀", "FAILED": "❌"}.get(r.status, "ℹ️")
+                icon = {
+                    "ONLINE": "✅",
+                    "STARTED": "🚀",
+                    "RENEWED": "🔄",
+                    "FAILED": "❌",
+                }.get(r.status, "ℹ️")
                 caption = (
                     f"<b>{icon} VektalNodes 巡检报告</b>\n"
                     f"账号: <code>{esc(r.account_name)}</code>\n"
