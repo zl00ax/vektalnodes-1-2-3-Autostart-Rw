@@ -14,7 +14,7 @@ on:
 jobs:
   keepalive:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -65,5 +65,11 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SKIP_JITTER: ${{ github.event.inputs.skip_jitter || 'false' }}
           NOTIFY_ONLY_ON_ACTION: ${{ vars.NOTIFY_ONLY_ON_ACTION || 'false' }}
+          JITTER_MIN: ${{ vars.JITTER_MIN || '60' }}
+          JITTER_MAX: ${{ vars.JITTER_MAX || '480' }}
+          ACCOUNT_GAP_MIN: ${{ vars.ACCOUNT_GAP_MIN || '45' }}
+          ACCOUNT_GAP_MAX: ${{ vars.ACCOUNT_GAP_MAX || '120' }}
+          STRICT_SUBNET_CHECK: ${{ vars.STRICT_SUBNET_CHECK || 'true' }}
+          STRICT_ASN_CHECK: ${{ vars.STRICT_ASN_CHECK || 'false' }}
         run: |
           python main.py
