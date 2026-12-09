@@ -26,10 +26,27 @@ jobs:
           python-version: '3.11'
 
       - name: Install sing-box (latest linux-amd64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          SB_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest \
-            | grep -oE 'https://[^"]+linux-amd64\.tar\.gz' | head -n 1)
-          curl -L "$SB_URL" -o sing-box.tar.gz
+          SB_URL=$(curl -fsSL \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/SagerNet/sing-box/releases/latest \
+            | jq -r '.assets[] | select(.name | endswith("-linux-amd64.tar.gz")) | .browser_download_url' \
+            | head -n 1 || true)
+
+          if test -z "$SB_URL"; then
+            echo "API 获取失败，改用 releases/latest 重定向解析最新版本..."
+            TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+              https://github.com/SagerNet/sing-box/releases/latest \
+              | sed 's|/$||' | awk -F'/' '{print $NF}')
+            VER="${TAG#v}"
+            SB_URL="https://github.com/SagerNet/sing-box/releases/download/${TAG}/sing-box-${VER}-linux-amd64.tar.gz"
+          fi
+
+          echo "Downloading sing-box from: $SB_URL"
+          curl -fsSL --retry 3 "$SB_URL" -o sing-box.tar.gz
           tar -xzf sing-box.tar.gz
           sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
           sudo chmod +x /usr/local/bin/sing-box
