@@ -64,5 +64,6 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SKIP_JITTER: ${{ github.event.inputs.skip_jitter || 'false' }}
+          NOTIFY_ONLY_ON_ACTION: ${{ vars.NOTIFY_ONLY_ON_ACTION || 'false' }}
         run: |
           python main.py
