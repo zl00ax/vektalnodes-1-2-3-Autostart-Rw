@@ -1,13 +1,38 @@
 import hashlib
+import json
 import os
 import random
 import re
+import shutil
+import tempfile
 import time
 from dataclasses import dataclass
 from patchright.sync_api import sync_playwright, Page
 
 PANEL_BASE = "https://panel.vektalnodes.in"
 SITE_BASE = "https://vektalnodes.in"
+
+COUNTRY_LOCALE_MAP = {
+    "US": "en-US",
+    "GB": "en-GB",
+    "UK": "en-GB",
+    "SG": "en-SG",
+    "CA": "en-CA",
+    "AU": "en-AU",
+    "NZ": "en-NZ",
+    "IE": "en-IE",
+    "IN": "en-IN",
+    "JP": "ja-JP",
+    "KR": "ko-KR",
+    "DE": "de-DE",
+    "FR": "fr-FR",
+    "NL": "nl-NL",
+    "ES": "es-ES",
+    "IT": "it-IT",
+    "BR": "pt-BR",
+    "HK": "zh-HK",
+    "TW": "zh-TW",
+}
 
 
 @dataclass
@@ -29,15 +54,203 @@ def human_sleep(min_s: float = 1.0, max_s: float = 2.6):
     time.sleep(random.uniform(min_s, max_s))
 
 
-def _pick_viewport(identity: str) -> dict:
-    pool = [
-        {"width": 1366, "height": 768},
-        {"width": 1440, "height": 900},
-        {"width": 1536, "height": 864},
-        {"width": 1600, "height": 900},
+def _seeded_rng(identity: str, salt: str = "") -> random.Random:
+    digest = hashlib.sha256(f"{identity}|{salt}".encode("utf-8")).hexdigest()
+    return random.Random(int(digest[:16], 16))
+
+
+def _build_account_profile(identity: str, account: dict, ip_info: dict | None = None) -> dict:
+    """
+    为每个账号生成稳定且相互独立的设备指纹档案（同一账号跨次运行保持一致，不同账号各不相同）：
+    - 分辨率 / 屏幕尺寸 / DPR
+    - 时区与语言（优先账号显式配置，其次自动对齐代理出口 IP 地区，避免 IP 与时区冲突）
+    - CPU 核数 / 内存 / WebGL 显卡信息 / Canvas & Audio 微扰种子
+    - 独立打字节奏特征
+    """
+    seed_key = str(account.get("fingerprint_seed") or identity).strip()
+    rng = _seeded_rng(seed_key, "vektal-device-v1")
+    ip_info = ip_info or {}
+
+    screen_pool = [
+        {"width": 1366, "height": 768, "dpr": 1},
+        {"width": 1440, "height": 900, "dpr": 1},
+        {"width": 1536, "height": 864, "dpr": 1.25},
+        {"width": 1600, "height": 900, "dpr": 1},
+        {"width": 1680, "height": 1050, "dpr": 1},
+        {"width": 1920, "height": 1080, "dpr": 1},
+        {"width": 1280, "height": 800, "dpr": 1.5},
+        {"width": 1440, "height": 900, "dpr": 2},
+        {"width": 1512, "height": 982, "dpr": 2},
+        {"width": 1360, "height": 768, "dpr": 1},
     ]
-    idx = int(hashlib.sha256(identity.encode("utf-8")).hexdigest(), 16) % len(pool)
-    return pool[idx]
+    chosen_screen = rng.choice(screen_pool)
+    vp_h = max(620, chosen_screen["height"] - rng.choice([68, 76, 84, 92, 104]))
+    viewport = {"width": chosen_screen["width"], "height": vp_h}
+    screen = {"width": chosen_screen["width"], "height": chosen_screen["height"]}
+
+    webgl_pool = [
+        ("Intel Inc.", "ANGLE (Intel, Intel(R) UHD Graphics 630 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Intel Inc.", "ANGLE (Intel, Intel(R) Iris(R) Xe Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("NVIDIA Corporation", "ANGLE (NVIDIA, NVIDIA GeForce GTX 1660 SUPER Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("NVIDIA Corporation", "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("AMD", "ANGLE (AMD, AMD Radeon RX 580 Series Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("AMD", "ANGLE (AMD, AMD Radeon(TM) Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)"),
+        ("Intel Open Source Technology Center", "Mesa Intel(R) UHD Graphics 620 (KBL GT2)"),
+        ("Intel", "Mesa Intel(R) Xe Graphics (TGL GT2)"),
+    ]
+    webgl_vendor, webgl_renderer = rng.choice(webgl_pool)
+
+    # 时区优先使用用户显式配置；未配置时自动对齐代理出口 IP 时区
+    explicit_tz = (account.get("timezone") or "").strip()
+    detected_tz = (ip_info.get("timezone") or "").strip()
+    timezone_id = explicit_tz or detected_tz or "Asia/Singapore"
+    tz_source = "配置指定" if explicit_tz else ("出口IP自动匹配" if detected_tz else "默认兜底")
+
+    # 语言优先使用用户显式配置；未配置时按出口 IP 国家自动映射
+    explicit_locale = (account.get("locale") or "").strip()
+    detected_cc = (ip_info.get("country") or "").strip().upper()
+    locale = explicit_locale or COUNTRY_LOCALE_MAP.get(detected_cc, "en-US")
+    primary_lang = locale.split("-")[0]
+    if primary_lang == "en":
+        accept_lang = f"{locale},en;q=0.9"
+        languages = [locale, "en"] if locale != "en" else ["en-US", "en"]
+    else:
+        accept_lang = f"{locale},{primary_lang};q=0.9,en-US;q=0.8,en;q=0.7"
+        languages = [locale, primary_lang, "en-US", "en"]
+
+    type_min = rng.randint(42, 72)
+    type_max = type_min + rng.randint(45, 85)
+
+    return {
+        "viewport": viewport,
+        "screen": screen,
+        "device_scale_factor": chosen_screen["dpr"],
+        "timezone_id": timezone_id,
+        "tz_source": tz_source,
+        "locale": locale,
+        "accept_language": accept_lang,
+        "languages": languages,
+        "hardware_concurrency": rng.choice([4, 6, 8, 12, 16]),
+        "device_memory": rng.choice([4, 8, 16]),
+        "webgl_vendor": webgl_vendor,
+        "webgl_renderer": webgl_renderer,
+        "canvas_seed": rng.randint(10000, 999999),
+        "audio_noise": rng.uniform(1e-7, 9e-7),
+        "type_delay_range": (type_min, type_max),
+    }
+
+
+def _build_fingerprint_script(profile: dict) -> str:
+    """
+    注入确定性的单账号设备指纹隔离脚本：
+    不篡改 User-Agent / Sec-CH-UA，保持与 Patchright 内核及 Cloudflare TLS 指纹一致，
+    仅隔离容易导致同机多号关联的硬件参数、WebGL、Canvas 与 AudioContext 指纹。
+    """
+    cfg = json.dumps(
+        {
+            "hardwareConcurrency": profile["hardware_concurrency"],
+            "deviceMemory": profile["device_memory"],
+            "languages": profile["languages"],
+            "webglVendor": profile["webgl_vendor"],
+            "webglRenderer": profile["webgl_renderer"],
+            "canvasSeed": profile["canvas_seed"],
+            "audioNoise": profile["audio_noise"],
+            "screenWidth": profile["screen"]["width"],
+            "screenHeight": profile["screen"]["height"],
+        },
+        ensure_ascii=False,
+    )
+    return f"""
+(() => {{
+  const CFG = {cfg};
+
+  const defineProp = (obj, prop, value) => {{
+    try {{
+      Object.defineProperty(obj, prop, {{
+        get: () => value,
+        configurable: true,
+      }});
+    }} catch (e) {{}}
+  }};
+
+  // 1. 硬件与语言属性隔离
+  defineProp(Navigator.prototype, 'hardwareConcurrency', CFG.hardwareConcurrency);
+  defineProp(Navigator.prototype, 'deviceMemory', CFG.deviceMemory);
+  defineProp(Navigator.prototype, 'languages', Object.freeze(CFG.languages.slice()));
+  defineProp(Screen.prototype, 'width', CFG.screenWidth);
+  defineProp(Screen.prototype, 'height', CFG.screenHeight);
+  defineProp(Screen.prototype, 'availWidth', CFG.screenWidth);
+  defineProp(Screen.prototype, 'availHeight', Math.max(600, CFG.screenHeight - 40));
+
+  // 2. WebGL 渲染器隔离（避免全部账号暴露相同的 Google SwiftShader）
+  const patchWebGL = (proto) => {{
+    if (!proto || !proto.getParameter) return;
+    const origGetParameter = proto.getParameter;
+    proto.getParameter = function(param) {{
+      if (param === 37445) return CFG.webglVendor;    // UNMASKED_VENDOR_WEBGL
+      if (param === 37446) return CFG.webglRenderer;  // UNMASKED_RENDERER_WEBGL
+      return origGetParameter.apply(this, arguments);
+    }};
+  }};
+  if (typeof WebGLRenderingContext !== 'undefined') patchWebGL(WebGLRenderingContext.prototype);
+  if (typeof WebGL2RenderingContext !== 'undefined') patchWebGL(WebGL2RenderingContext.prototype);
+
+  // 3. Canvas 确定性微扰（同一账号每次一致，不同账号哈希不同）
+  const addCanvasNoise = (ctx, width, height) => {{
+    try {{
+      if (!ctx || !width || !height) return;
+      const w = Math.min(width, 64);
+      const h = Math.min(height, 64);
+      const img = CanvasRenderingContext2D.prototype.getImageData.call(ctx, 0, 0, w, h);
+      const data = img.data;
+      if (data.length >= 16) {{
+        const idx = ((CFG.canvasSeed % Math.floor(data.length / 4)) * 4);
+        const delta = (CFG.canvasSeed % 2 === 0) ? 1 : -1;
+        data[idx] = Math.max(0, Math.min(255, data[idx] + delta));
+        ctx.putImageData(img, 0, 0);
+      }}
+    }} catch (e) {{}}
+  }};
+
+  const origToDataURL = HTMLCanvasElement.prototype.toDataURL;
+  HTMLCanvasElement.prototype.toDataURL = function() {{
+    try {{
+      const ctx = this.getContext('2d');
+      if (ctx) addCanvasNoise(ctx, this.width, this.height);
+    }} catch (e) {{}}
+    return origToDataURL.apply(this, arguments);
+  }};
+
+  const origToBlob = HTMLCanvasElement.prototype.toBlob;
+  if (origToBlob) {{
+    HTMLCanvasElement.prototype.toBlob = function() {{
+      try {{
+        const ctx = this.getContext('2d');
+        if (ctx) addCanvasNoise(ctx, this.width, this.height);
+      }} catch (e) {{}}
+      return origToBlob.apply(this, arguments);
+    }};
+  }}
+
+  // 4. AudioContext 确定性微扰
+  if (typeof AudioBuffer !== 'undefined' && AudioBuffer.prototype.getChannelData) {{
+    const origGetChannelData = AudioBuffer.prototype.getChannelData;
+    AudioBuffer.prototype.getChannelData = function() {{
+      const res = origGetChannelData.apply(this, arguments);
+      if (res && res.length > 0 && !res.__vektalNoised) {{
+        try {{
+          const step = Math.max(1, Math.floor(res.length / 16));
+          for (let i = 0; i < res.length; i += step) {{
+            res[i] = res[i] + CFG.audioNoise;
+          }}
+          Object.defineProperty(res, '__vektalNoised', {{ value: true }});
+        }} catch (e) {{}}
+      }}
+      return res;
+    }};
+  }}
+}})();
+"""
 
 
 def _safe_wait_networkidle(page: Page, timeout: int = 12000):
@@ -51,13 +264,30 @@ def _sanitize_filename(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+", "_", name).strip("_") or "account"
 
 
-def _human_type(page: Page, locator, text: str):
+def _human_click(page: Page, locator):
+    """拟人化点击：先滚动到可视区并轻移鼠标到元素内随机偏移位置再点击"""
     locator.scroll_into_view_if_needed()
+    try:
+        box = locator.bounding_box()
+        if box and box["width"] > 4 and box["height"] > 4:
+            tx = box["x"] + box["width"] * random.uniform(0.28, 0.72)
+            ty = box["y"] + box["height"] * random.uniform(0.28, 0.72)
+            page.mouse.move(tx, ty, steps=random.randint(4, 10))
+            human_sleep(0.12, 0.35)
+            page.mouse.click(tx, ty)
+            return
+    except Exception:
+        pass
     locator.click()
+
+
+def _human_type(page: Page, locator, text: str, delay_range: tuple[int, int] = (45, 130)):
+    _human_click(page, locator)
     human_sleep(0.25, 0.6)
     locator.fill("")
+    low, high = delay_range
     for ch in text:
-        page.keyboard.type(ch, delay=random.randint(45, 130))
+        page.keyboard.type(ch, delay=random.randint(low, high))
 
 
 # ==================== 面板电源与状态检测 ====================
@@ -203,7 +433,7 @@ def _is_server_offline(page: Page, start_btn, name: str) -> bool:
     return uptime_offline
 
 
-# ==================== 主站登录与续期逻辑（合并自 renew_worker.py） ====================
+# ==================== 主站登录与续期逻辑 ====================
 
 def _check_confirm_checkbox(page: Page) -> bool:
     checkbox = page.locator('input[type="checkbox"]').first
@@ -295,7 +525,7 @@ def _goto_renewal_page(page: Page, name: str, prefer_nav_click: bool = True):
         renew_nav = page.locator('a[href*="renewal"], a:has-text("Renew Server")').first
         if renew_nav.count() > 0 and renew_nav.is_visible():
             log(name, "主站：点击左侧 Renew Server 导航...")
-            renew_nav.click()
+            _human_click(page, renew_nav)
             try:
                 page.wait_for_url(lambda u: "renewal" in u, timeout=12000)
             except Exception:
@@ -341,7 +571,13 @@ def _find_enabled_renew_buttons(page: Page):
     return buttons
 
 
-def _login_panel(page: Page, username: str, password: str, name: str) -> tuple[bool, str]:
+def _login_panel(
+    page: Page,
+    username: str,
+    password: str,
+    name: str,
+    delay_range: tuple[int, int] = (45, 130),
+) -> tuple[bool, str]:
     """登录控制面板 panel.vektalnodes.in"""
     log(name, "正在打开面板登录页 /auth/login ...")
     page.goto(f"{PANEL_BASE}/auth/login", wait_until="domcontentloaded")
@@ -357,15 +593,15 @@ def _login_panel(page: Page, username: str, password: str, name: str) -> tuple[b
     user_input = page.locator('input[name="username"], input[type="email"]').first
     pwd_input = page.locator('input[name="password"], input[type="password"]').first
     user_input.wait_for(state="visible", timeout=20000)
-    _human_type(page, user_input, username)
+    _human_type(page, user_input, username, delay_range=delay_range)
     human_sleep(0.5, 1.2)
 
     pwd_input.wait_for(state="visible", timeout=10000)
-    _human_type(page, pwd_input, password)
+    _human_type(page, pwd_input, password, delay_range=delay_range)
     human_sleep(0.7, 1.4)
 
     log(name, "点击 Login 提交登录，等待跳转...")
-    page.locator('button[type="submit"]').first.click()
+    _human_click(page, page.locator('button[type="submit"]').first)
     try:
         page.wait_for_url(lambda u: "/auth/login" not in u, timeout=25000)
     except Exception:
@@ -381,7 +617,13 @@ def _login_panel(page: Page, username: str, password: str, name: str) -> tuple[b
     return True, ""
 
 
-def _ensure_site_logged_in(page: Page, site_email: str, site_password: str, name: str) -> tuple[bool, str]:
+def _ensure_site_logged_in(
+    page: Page,
+    site_email: str,
+    site_password: str,
+    name: str,
+    delay_range: tuple[int, int] = (45, 130),
+) -> tuple[bool, str]:
     """确保已登录主站 vektalnodes.in（同一浏览器会话内已登录时自动跳过）"""
     log(name, "主站：检查主站登录会话，访问 /renewal-costs ...")
     page.goto(f"{SITE_BASE}/renewal-costs", wait_until="domcontentloaded")
@@ -411,11 +653,11 @@ def _ensure_site_logged_in(page: Page, site_email: str, site_password: str, name
     pwd_input = page.locator('input[type="password"], input[name="password"]').first
 
     email_input.wait_for(state="visible", timeout=20000)
-    _human_type(page, email_input, site_email)
+    _human_type(page, email_input, site_email, delay_range=delay_range)
     human_sleep(0.6, 1.3)
 
     pwd_input.wait_for(state="visible", timeout=10000)
-    _human_type(page, pwd_input, site_password)
+    _human_type(page, pwd_input, site_password, delay_range=delay_range)
     human_sleep(0.7, 1.5)
 
     log(name, "主站：勾选 I confirm 年龄与条款复选框...")
@@ -437,7 +679,7 @@ def _ensure_site_logged_in(page: Page, site_email: str, site_password: str, name
         return False, "主站勾选确认框后 Sign In 按钮仍处于禁用状态"
 
     log(name, "主站：点击 Sign In 登录...")
-    sign_in_btn.click()
+    _human_click(page, sign_in_btn)
     try:
         page.wait_for_url(lambda u: "/login" not in u, timeout=25000)
     except Exception:
@@ -458,6 +700,7 @@ def _renew_via_main_site(
     site_password: str,
     srv_id: str,
     name: str,
+    delay_range: tuple[int, int] = (45, 130),
 ) -> tuple[bool, str, str]:
     """
     通过主站 vektalnodes.in 完成免费续期。
@@ -466,11 +709,10 @@ def _renew_via_main_site(
     if not site_email or not site_password:
         return False, "缺少主站登录邮箱或密码（email/site_email 或 password/site_password）", ""
 
-    ok, err = _ensure_site_logged_in(page, site_email, site_password, name)
+    ok, err = _ensure_site_logged_in(page, site_email, site_password, name, delay_range=delay_range)
     if not ok:
         return False, err, ""
 
-    # 确保进入 /renewal-costs 页面
     if "renewal" not in page.url:
         _goto_renewal_page(page, name, prefer_nav_click=True)
     else:
@@ -486,9 +728,8 @@ def _renew_via_main_site(
             target_btn = current_btns[0]
             btn_label = (target_btn.inner_text() or "").strip()
             log(name, f"主站：检测到可续期按钮 '{btn_label}'，准备点击...")
-            target_btn.scroll_into_view_if_needed()
             human_sleep(0.8, 1.6)
-            target_btn.click()
+            _human_click(page, target_btn)
             clicked_count += 1
 
             deadline = time.time() + 25
@@ -520,7 +761,6 @@ def _renew_via_main_site(
             hint,
         )
 
-    # 未找到可点击按钮，检查是否已经处于活跃状态（例如同账号刚续期完）
     body_text = page.locator("body").inner_text()
     hint = _extract_next_renewal_hint(body_text)
     if _is_active_text(body_text) or "Renewals look healthy" in body_text:
@@ -536,6 +776,7 @@ def _return_to_panel_and_wait_unsuspend(
     username: str,
     password: str,
     name: str,
+    delay_range: tuple[int, int] = (45, 130),
 ) -> bool:
     """续期完成后切回面板控制台，等待后台同步解除 Suspended 状态"""
     target_url = f"{PANEL_BASE}/server/{srv_id}"
@@ -546,10 +787,9 @@ def _return_to_panel_and_wait_unsuspend(
     _safe_wait_networkidle(page, timeout=15000)
     human_sleep(3.0, 5.0)
 
-    # 极少数情况面板登录态失效，自动重新登录一次
     if "/auth/login" in page.url:
         log(name, "返回面板时会话已失效，重新登录面板...")
-        ok, _ = _login_panel(page, username, password, name)
+        ok, _ = _login_panel(page, username, password, name, delay_range=delay_range)
         if not ok:
             return False
         page.goto(target_url, wait_until="domcontentloaded")
@@ -603,7 +843,7 @@ def _restart_or_start_after_renew(
 
         if offline and start_clickable:
             log(name, f"续期后服务器 {srv_id} 处于 Offline，点击 Start 启动服务器...")
-            start_btn.click()
+            _human_click(page, start_btn)
             human_sleep(12.0, 16.0)
             shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_started.png")
             page.screenshot(path=shot, full_page=False)
@@ -618,7 +858,7 @@ def _restart_or_start_after_renew(
 
         if restart_clickable:
             log(name, f"续期后点击 Restart 重启服务器 {srv_id}...")
-            restart_btn.click()
+            _human_click(page, restart_btn)
             human_sleep(12.0, 16.0)
             shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_restarted.png")
             page.screenshot(path=shot, full_page=False)
@@ -633,7 +873,7 @@ def _restart_or_start_after_renew(
 
         if start_clickable:
             log(name, f"续期后点击 Start 启动服务器 {srv_id}...")
-            start_btn.click()
+            _human_click(page, start_btn)
             human_sleep(12.0, 16.0)
             shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_started.png")
             page.screenshot(path=shot, full_page=False)
@@ -678,6 +918,7 @@ def run_account_check(
     proxy_url: str,
     exit_ip: str,
     screenshot_dir: str = "screenshots",
+    ip_info: dict | None = None,
 ) -> list[CheckResult]:
     os.makedirs(screenshot_dir, exist_ok=True)
     username = (account.get("username") or account.get("email") or "").strip()
@@ -687,8 +928,6 @@ def run_account_check(
     site_password = account.get("site_password") or password
     name = (account.get("name") or username or "Account").strip()
     target_server_id = account.get("server_id", "").strip()
-    timezone_id = account.get("timezone", "Asia/Singapore")
-    locale = account.get("locale", "en-US")
     safe_name = _sanitize_filename(name)
 
     results: list[CheckResult] = []
@@ -696,158 +935,174 @@ def run_account_check(
         results.append(CheckResult(name, "-", exit_ip, "FAILED", "账号配置缺少 username/email 或 password", None))
         return results
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            proxy={"server": proxy_url},
-            args=[
-                "--disable-blink-features=AutomationControlled",
-                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
-                "--enforce-webrtc-ip-permission-check",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-            ],
-        )
+    profile = _build_account_profile(username, account, ip_info=ip_info)
+    delay_range = profile["type_delay_range"]
+    log(
+        name,
+        f"独立环境档案 | 分辨率={profile['viewport']['width']}x{profile['viewport']['height']}@{profile['device_scale_factor']}x "
+        f"| 时区={profile['timezone_id']}({profile['tz_source']}) | 语言={profile['locale']} "
+        f"| CPU={profile['hardware_concurrency']}C/{profile['device_memory']}G",
+    )
 
-        context = browser.new_context(
-            viewport=_pick_viewport(username),
-            locale=locale,
-            timezone_id=timezone_id,
-            device_scale_factor=1,
-        )
-        page = context.new_page()
-        page.set_default_timeout(45000)
+    profile_dir = tempfile.mkdtemp(prefix=f"vektal_prof_{safe_name}_")
 
-        try:
-            # 1. 登录控制面板
-            logged_in, login_err = _login_panel(page, username, password, name)
-            if not logged_in:
-                shot = os.path.join(screenshot_dir, f"{safe_name}_login_failed.png")
-                page.screenshot(path=shot, full_page=False)
-                results.append(CheckResult(name, "-", exit_ip, "FAILED", login_err, shot))
-                return results
+    try:
+        with sync_playwright() as p:
+            context = p.chromium.launch_persistent_context(
+                user_data_dir=profile_dir,
+                headless=True,
+                proxy={"server": proxy_url},
+                args=[
+                    "--disable-blink-features=AutomationControlled",
+                    "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+                    "--enforce-webrtc-ip-permission-check",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                ],
+                viewport=profile["viewport"],
+                screen=profile["screen"],
+                locale=profile["locale"],
+                timezone_id=profile["timezone_id"],
+                device_scale_factor=profile["device_scale_factor"],
+                extra_http_headers={"Accept-Language": profile["accept_language"]},
+            )
+            context.add_init_script(_build_fingerprint_script(profile))
+            page = context.pages[0] if context.pages else context.new_page()
+            page.set_default_timeout(45000)
 
-            # 2. 等待首页服务器卡片渲染并收集服务器列表
-            server_hrefs: list[str] = []
-            if target_server_id:
-                server_hrefs = [f"/server/{target_server_id}"]
-            else:
-                try:
-                    page.locator('a[href*="/server/"]').first.wait_for(state="visible", timeout=15000)
-                except Exception:
-                    pass
-                links = page.locator('a[href*="/server/"]').all()
-                for lk in links:
-                    href = lk.get_attribute("href")
-                    if href and href not in server_hrefs:
-                        server_hrefs.append(href)
+            try:
+                # 1. 登录控制面板
+                logged_in, login_err = _login_panel(page, username, password, name, delay_range=delay_range)
+                if not logged_in:
+                    shot = os.path.join(screenshot_dir, f"{safe_name}_login_failed.png")
+                    page.screenshot(path=shot, full_page=False)
+                    results.append(CheckResult(name, "-", exit_ip, "FAILED", login_err, shot))
+                    return results
 
-            log(name, f"识别到服务器列表: {', '.join(server_hrefs) if server_hrefs else '空'}")
-
-            if not server_hrefs:
-                shot = os.path.join(screenshot_dir, f"{safe_name}_no_server.png")
-                page.screenshot(path=shot, full_page=False)
-                results.append(CheckResult(name, "-", exit_ip, "FAILED", "首页未找到任何服务器卡片", shot))
-                return results
-
-            # 3. 逐个进入服务器控制台检查状态
-            for href in server_hrefs:
-                srv_id = href.rstrip("/").split("/")[-1]
-                log(name, f"正在进入服务器控制台: {srv_id} ...")
-
-                card = page.locator(f'a[href*="{srv_id}"]').first
-                if card.count() > 0 and card.is_visible():
-                    card.click()
+                # 2. 等待首页服务器卡片渲染并收集服务器列表
+                server_hrefs: list[str] = []
+                if target_server_id:
+                    server_hrefs = [f"/server/{target_server_id}"]
+                else:
                     try:
-                        page.wait_for_url(lambda u: srv_id in u, timeout=15000)
+                        page.locator('a[href*="/server/"]').first.wait_for(state="visible", timeout=15000)
                     except Exception:
                         pass
+                    links = page.locator('a[href*="/server/"]').all()
+                    for lk in links:
+                        href = lk.get_attribute("href")
+                        if href and href not in server_hrefs:
+                            server_hrefs.append(href)
 
-                if srv_id not in page.url:
-                    full_url = href if href.startswith("http") else f"{PANEL_BASE}{href}"
-                    page.goto(full_url, wait_until="domcontentloaded")
+                log(name, f"识别到服务器列表: {', '.join(server_hrefs) if server_hrefs else '空'}")
 
-                # 等待 Wings WebSocket 建连并刷新实时状态
-                _safe_wait_networkidle(page, timeout=12000)
-                log(name, f"已进入 {page.url}，等待 10 秒同步 WebSocket 实时状态...")
-                human_sleep(9.0, 12.0)
+                if not server_hrefs:
+                    shot = os.path.join(screenshot_dir, f"{safe_name}_no_server.png")
+                    page.screenshot(path=shot, full_page=False)
+                    results.append(CheckResult(name, "-", exit_ip, "FAILED", "首页未找到任何服务器卡片", shot))
+                    return results
 
-                # 分支 A：检测到 Suspended -> 跳转主站自动登录续期 -> 返回面板启动/重启
-                if _is_server_suspended(page, name):
-                    renew_ok, renew_msg, renew_hint = _renew_via_main_site(
-                        page, site_email, site_password, srv_id, name
-                    )
-                    if not renew_ok:
-                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_site_renew_failed.png")
-                        page.screenshot(path=shot, full_page=False)
-                        results.append(
-                            CheckResult(name, srv_id, exit_ip, "FAILED", f"检测到 Suspended，主站自动续期失败: {renew_msg}", shot)
+                # 3. 逐个进入服务器控制台检查状态
+                for href in server_hrefs:
+                    srv_id = href.rstrip("/").split("/")[-1]
+                    log(name, f"正在进入服务器控制台: {srv_id} ...")
+
+                    card = page.locator(f'a[href*="{srv_id}"]').first
+                    if card.count() > 0 and card.is_visible():
+                        _human_click(page, card)
+                        try:
+                            page.wait_for_url(lambda u: srv_id in u, timeout=15000)
+                        except Exception:
+                            pass
+
+                    if srv_id not in page.url:
+                        full_url = href if href.startswith("http") else f"{PANEL_BASE}{href}"
+                        page.goto(full_url, wait_until="domcontentloaded")
+
+                    # 等待 Wings WebSocket 建连并刷新实时状态
+                    _safe_wait_networkidle(page, timeout=12000)
+                    log(name, f"已进入 {page.url}，等待 10 秒同步 WebSocket 实时状态...")
+                    human_sleep(9.0, 12.0)
+
+                    # 分支 A：检测到 Suspended -> 跳转主站自动登录续期 -> 返回面板启动/重启
+                    if _is_server_suspended(page, name):
+                        renew_ok, renew_msg, renew_hint = _renew_via_main_site(
+                            page, site_email, site_password, srv_id, name, delay_range=delay_range
                         )
-                    else:
-                        unsuspended = _return_to_panel_and_wait_unsuspend(page, srv_id, username, password, name)
-                        if unsuspended:
+                        if not renew_ok:
+                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_site_renew_failed.png")
+                            page.screenshot(path=shot, full_page=False)
                             results.append(
-                                _restart_or_start_after_renew(
-                                    page, name, srv_id, exit_ip, safe_name, screenshot_dir, renew_hint=renew_hint
-                                )
+                                CheckResult(name, srv_id, exit_ip, "FAILED", f"检测到 Suspended，主站自动续期失败: {renew_msg}", shot)
                             )
                         else:
-                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_still_suspended.png")
-                            page.screenshot(path=shot, full_page=False)
-                            results.append(
-                                CheckResult(
-                                    name,
-                                    srv_id,
-                                    exit_ip,
-                                    "FAILED",
-                                    f"主站已续期（{renew_msg}），但返回面板后仍显示 Suspended，请检查截图",
-                                    shot,
+                            unsuspended = _return_to_panel_and_wait_unsuspend(
+                                page, srv_id, username, password, name, delay_range=delay_range
+                            )
+                            if unsuspended:
+                                results.append(
+                                    _restart_or_start_after_renew(
+                                        page, name, srv_id, exit_ip, safe_name, screenshot_dir, renew_hint=renew_hint
+                                    )
                                 )
-                            )
-                else:
-                    # 分支 B：未暂停，保持原有检测与自动开机逻辑不变
-                    start_btn = _find_start_button(page)
-                    offline = _is_server_offline(page, start_btn, name)
-
-                    if offline:
-                        if start_btn is not None and not start_btn.is_disabled():
-                            log(name, f"服务器 {srv_id} 处于 Offline，点击 Start 按钮开机...")
-                            start_btn.click()
-                            human_sleep(12.0, 16.0)
-                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_started.png")
-                            page.screenshot(path=shot, full_page=False)
-                            results.append(
-                                CheckResult(name, srv_id, exit_ip, "STARTED", "检测到 Offline，已点击 Start 开机", shot)
-                            )
-                        else:
-                            log(name, f"服务器 {srv_id} 处于 Offline，但未找到可点击的 Start 按钮")
-                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_btn_missing.png")
-                            page.screenshot(path=shot, full_page=False)
-                            results.append(
-                                CheckResult(name, srv_id, exit_ip, "FAILED", "检测到 Offline，但未找到可点击的 Start 按钮", shot)
-                            )
+                            else:
+                                shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_still_suspended.png")
+                                page.screenshot(path=shot, full_page=False)
+                                results.append(
+                                    CheckResult(
+                                        name,
+                                        srv_id,
+                                        exit_ip,
+                                        "FAILED",
+                                        f"主站已续期（{renew_msg}），但返回面板后仍显示 Suspended，请检查截图",
+                                        shot,
+                                    )
+                                )
                     else:
-                        log(name, f"服务器 {srv_id} 运行正常 (ONLINE)，无需操作")
-                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_online.png")
-                        page.screenshot(path=shot, full_page=False)
-                        results.append(
-                            CheckResult(name, srv_id, exit_ip, "ONLINE", "服务器运行正常，无需操作", shot)
-                        )
+                        # 分支 B：未暂停，保持原有检测与自动开机逻辑不变
+                        start_btn = _find_start_button(page)
+                        offline = _is_server_offline(page, start_btn, name)
 
-                if len(server_hrefs) > 1:
-                    page.goto(PANEL_BASE, wait_until="domcontentloaded")
-                    human_sleep(2.0, 4.0)
+                        if offline:
+                            if start_btn is not None and not start_btn.is_disabled():
+                                log(name, f"服务器 {srv_id} 处于 Offline，点击 Start 按钮开机...")
+                                _human_click(page, start_btn)
+                                human_sleep(12.0, 16.0)
+                                shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_started.png")
+                                page.screenshot(path=shot, full_page=False)
+                                results.append(
+                                    CheckResult(name, srv_id, exit_ip, "STARTED", "检测到 Offline，已点击 Start 开机", shot)
+                                )
+                            else:
+                                log(name, f"服务器 {srv_id} 处于 Offline，但未找到可点击的 Start 按钮")
+                                shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_btn_missing.png")
+                                page.screenshot(path=shot, full_page=False)
+                                results.append(
+                                    CheckResult(name, srv_id, exit_ip, "FAILED", "检测到 Offline，但未找到可点击的 Start 按钮", shot)
+                                )
+                        else:
+                            log(name, f"服务器 {srv_id} 运行正常 (ONLINE)，无需操作")
+                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_online.png")
+                            page.screenshot(path=shot, full_page=False)
+                            results.append(
+                                CheckResult(name, srv_id, exit_ip, "ONLINE", "服务器运行正常，无需操作", shot)
+                            )
 
-        except Exception as e:
-            log(name, f"执行异常: {e}")
-            shot = os.path.join(screenshot_dir, f"{safe_name}_error.png")
-            try:
-                page.screenshot(path=shot, full_page=False)
-            except Exception:
-                shot = None
-            results.append(CheckResult(name, target_server_id or "-", exit_ip, "FAILED", f"执行异常: {e}", shot))
-        finally:
-            context.close()
-            browser.close()
+                    if len(server_hrefs) > 1:
+                        page.goto(PANEL_BASE, wait_until="domcontentloaded")
+                        human_sleep(2.0, 4.0)
+
+            except Exception as e:
+                log(name, f"执行异常: {e}")
+                shot = os.path.join(screenshot_dir, f"{safe_name}_error.png")
+                try:
+                    page.screenshot(path=shot, full_page=False)
+                except Exception:
+                    shot = None
+                results.append(CheckResult(name, target_server_id or "-", exit_ip, "FAILED", f"执行异常: {e}", shot))
+            finally:
+                context.close()
+    finally:
+        shutil.rmtree(profile_dir, ignore_errors=True)
 
     return results
