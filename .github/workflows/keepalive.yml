@@ -2,7 +2,7 @@ name: VektalNodes KeepAlive
 
 on:
   schedule:
-    # UTC 01:17 和 13:17（对应北京时间 09:17 和 21:17），配合脚本内 1~8 分钟随机延迟
+    # UTC 01:17 和 13:17（对应北京时间 09:17 和 21:17），配合 GitHub 调度漂移与脚本内随机延迟
     - cron: '17 1,13 * * *'
   workflow_dispatch:
     inputs:
@@ -14,7 +14,7 @@ on:
 jobs:
   keepalive:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -24,11 +24,27 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
-      - name: Install sing-box (latest linux-amd64)
+      - name: Cache sing-box binary
+        id: cache-singbox
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/bin/sing-box
+          key: ${{ runner.os }}-sing-box-v1
+
+      - name: Install sing-box (if cache miss)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          if [ -x "$HOME/.local/bin/sing-box" ]; then
+            echo "sing-box 命中缓存，跳过下载"
+            "$HOME/.local/bin/sing-box" version
+            exit 0
+          fi
+
           SB_URL=$(curl -fsSL \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
@@ -37,7 +53,6 @@ jobs:
             | head -n 1 || true)
 
           if test -z "$SB_URL"; then
-            echo "API 获取失败，改用 releases/latest 重定向解析最新版本..."
             TAG=$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
               https://github.com/SagerNet/sing-box/releases/latest \
               | sed 's|/$||' | awk -F'/' '{print $NF}')
@@ -45,17 +60,27 @@ jobs:
             SB_URL="https://github.com/SagerNet/sing-box/releases/download/${TAG}/sing-box-${VER}-linux-amd64.tar.gz"
           fi
 
-          echo "Downloading sing-box from: $SB_URL"
           curl -fsSL --retry 3 "$SB_URL" -o sing-box.tar.gz
           tar -xzf sing-box.tar.gz
-          sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
-          sudo chmod +x /usr/local/bin/sing-box
-          sing-box version
+          mv sing-box-*/sing-box "$HOME/.local/bin/sing-box"
+          chmod +x "$HOME/.local/bin/sing-box"
+          "$HOME/.local/bin/sing-box" version
+
+      - name: Cache Patchright Chromium
+        id: cache-chromium
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-patchright-chromium-${{ hashFiles('requirements.txt') }}
 
       - name: Install Python dependencies & Patchright Chromium
         run: |
           pip install -r requirements.txt
-          patchright install chromium
+          if [ "${{ steps.cache-chromium.outputs.cache-hit }}" != "true" ]; then
+            patchright install chromium
+          else
+            echo "Patchright Chromium 命中缓存，跳过浏览器下载"
+          fi
           patchright install-deps chromium
 
       - name: Run VektalNodes KeepAlive
@@ -65,10 +90,11 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           SKIP_JITTER: ${{ github.event.inputs.skip_jitter || 'false' }}
           NOTIFY_ONLY_ON_ACTION: ${{ vars.NOTIFY_ONLY_ON_ACTION || 'false' }}
-          JITTER_MIN: ${{ vars.JITTER_MIN || '60' }}
-          JITTER_MAX: ${{ vars.JITTER_MAX || '480' }}
-          ACCOUNT_GAP_MIN: ${{ vars.ACCOUNT_GAP_MIN || '45' }}
-          ACCOUNT_GAP_MAX: ${{ vars.ACCOUNT_GAP_MAX || '120' }}
+          JITTER_MIN: ${{ vars.JITTER_MIN || '15' }}
+          JITTER_MAX: ${{ vars.JITTER_MAX || '90' }}
+          STAGGER_MIN: ${{ vars.STAGGER_MIN || '12' }}
+          STAGGER_MAX: ${{ vars.STAGGER_MAX || '30' }}
+          MAX_CONCURRENCY: ${{ vars.MAX_CONCURRENCY || '2' }}
           STRICT_SUBNET_CHECK: ${{ vars.STRICT_SUBNET_CHECK || 'true' }}
           STRICT_ASN_CHECK: ${{ vars.STRICT_ASN_CHECK || 'false' }}
         run: |
