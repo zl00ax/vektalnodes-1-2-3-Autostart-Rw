@@ -15,11 +15,23 @@ def get_free_port() -> int:
         return s.getsockname()[1]
 
 
-def get_public_ip(proxy_url: str | None = None, timeout: int = 15) -> str:
+def wait_for_port(port: int, timeout: float = 8.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.0):
+                return True
+        except OSError:
+            time.sleep(0.3)
+    return False
+
+
+def get_public_ip(proxy_url: str | None = None, timeout: int = 18) -> str:
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
     endpoints = [
         "https://api.ipify.org?format=json",
         "https://ipinfo.io/json",
+        "https://api.myip.com",
     ]
     last_err = None
     for url in endpoints:
@@ -29,7 +41,7 @@ def get_public_ip(proxy_url: str | None = None, timeout: int = 15) -> str:
             data = resp.json()
             ip = data.get("ip")
             if ip:
-                return ip.strip()
+                return str(ip).strip()
         except Exception as e:
             last_err = e
     raise RuntimeError(f"无法获取出口 IP: {last_err}")
@@ -43,8 +55,14 @@ def _b64_decode(data: str) -> str:
     return base64.b64decode(data).decode("utf-8")
 
 
+def _is_truthy(val: str | bool | None) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val or "").strip().lower() in ("1", "true", "yes")
+
+
 def parse_node_uri(node: str | dict) -> dict:
-    """将常见代理分享链接转换为 sing-box outbound 配置"""
+    """将常见代理分享链接（vless/vmess/hy2/trojan/ss）转换为 sing-box outbound 配置"""
     if isinstance(node, dict):
         outbound = dict(node)
         outbound.setdefault("tag", "proxy")
@@ -56,6 +74,7 @@ def parse_node_uri(node: str | dict) -> dict:
         outbound.setdefault("tag", "proxy")
         return outbound
 
+    # 1. VMess
     if node.startswith("vmess://"):
         raw = json.loads(_b64_decode(node[8:]))
         outbound = {
@@ -64,28 +83,67 @@ def parse_node_uri(node: str | dict) -> dict:
             "server": raw["add"],
             "server_port": int(raw["port"]),
             "uuid": raw["id"],
-            "security": raw.get("scy", "auto"),
+            "security": raw.get("scy") or "auto",
             "alter_id": int(raw.get("aid", 0)),
         }
-        if raw.get("tls") == "tls":
-            outbound["tls"] = {
+        if str(raw.get("tls", "")).lower() in ("tls", "1", "true"):
+            tls_cfg = {
                 "enabled": True,
                 "server_name": raw.get("sni") or raw.get("host") or raw["add"],
-                "insecure": bool(raw.get("allowInsecure", False)),
+                "insecure": _is_truthy(raw.get("allowInsecure") or raw.get("insecure")),
             }
-        net = raw.get("net", "tcp")
+            if raw.get("fp"):
+                tls_cfg["utls"] = {"enabled": True, "fingerprint": raw["fp"]}
+            outbound["tls"] = tls_cfg
+
+        net = str(raw.get("net", "tcp")).lower()
         if net == "ws":
-            outbound["transport"] = {
-                "type": "ws",
-                "path": raw.get("path", "/"),
-                "headers": {"Host": raw["host"]} if raw.get("host") else {},
-            }
+            transport = {"type": "ws", "path": raw.get("path") or "/"}
+            if raw.get("host"):
+                transport["headers"] = {"Host": raw["host"]}
+            outbound["transport"] = transport
         elif net == "grpc":
             outbound["transport"] = {
                 "type": "grpc",
-                "service_name": raw.get("path", ""),
+                "service_name": raw.get("path") or "",
             }
+        elif net == "httpupgrade":
+            transport = {"type": "httpupgrade", "path": raw.get("path") or "/"}
+            if raw.get("host"):
+                transport["host"] = raw["host"]
+            outbound["transport"] = transport
         return outbound
+
+    # 2. Shadowsocks (SS)
+    if node.startswith("ss://"):
+        body = node[5:].split("#", 1)[0]
+        if "@" in body:
+            userinfo_part, server_part = body.rsplit("@", 1)
+            if ":" not in unquote(userinfo_part):
+                userinfo = _b64_decode(userinfo_part)
+            else:
+                userinfo = unquote(userinfo_part)
+            method, password = userinfo.split(":", 1)
+            server_part = server_part.split("?", 1)[0]
+            parsed_srv = urlparse(f"ss://{server_part}")
+            host, port = parsed_srv.hostname, parsed_srv.port
+        else:
+            decoded = _b64_decode(body.split("?", 1)[0])
+            userinfo, server_part = decoded.rsplit("@", 1)
+            method, password = userinfo.split(":", 1)
+            parsed_srv = urlparse(f"ss://{server_part}")
+            host, port = parsed_srv.hostname, parsed_srv.port
+
+        if not host or not port:
+            raise ValueError("SS 节点缺少服务器地址或端口")
+        return {
+            "type": "shadowsocks",
+            "tag": "proxy",
+            "server": host,
+            "server_port": int(port),
+            "method": method,
+            "password": password,
+        }
 
     parsed = urlparse(node)
     scheme = parsed.scheme.lower()
@@ -93,6 +151,10 @@ def parse_node_uri(node: str | dict) -> dict:
     host = parsed.hostname
     port = parsed.port
 
+    if not host:
+        raise ValueError(f"节点缺少主机地址: {scheme}")
+
+    # 3. VLESS (TCP / Reality / WS / gRPC / HTTPUpgrade)
     if scheme == "vless":
         outbound = {
             "type": "vless",
@@ -109,10 +171,11 @@ def parse_node_uri(node: str | dict) -> dict:
             tls_cfg = {
                 "enabled": True,
                 "server_name": qs.get("sni") or qs.get("host") or host,
-                "insecure": qs.get("allowInsecure", "0") in ("1", "true"),
+                "insecure": _is_truthy(qs.get("insecure") or qs.get("allowInsecure")),
             }
-            if qs.get("fp"):
-                tls_cfg["utls"] = {"enabled": True, "fingerprint": qs["fp"]}
+            fp = qs.get("fp") or ("chrome" if security == "reality" else "")
+            if fp:
+                tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
             if security == "reality":
                 tls_cfg["reality"] = {
                     "enabled": True,
@@ -123,18 +186,23 @@ def parse_node_uri(node: str | dict) -> dict:
 
         net = qs.get("type", "tcp").lower()
         if net == "ws":
-            outbound["transport"] = {
-                "type": "ws",
-                "path": qs.get("path", "/"),
-                "headers": {"Host": qs["host"]} if qs.get("host") else {},
-            }
+            transport = {"type": "ws", "path": unquote(qs.get("path", "/"))}
+            if qs.get("host"):
+                transport["headers"] = {"Host": qs["host"]}
+            outbound["transport"] = transport
         elif net == "grpc":
             outbound["transport"] = {
                 "type": "grpc",
-                "service_name": qs.get("serviceName") or qs.get("path", ""),
+                "service_name": unquote(qs.get("serviceName") or qs.get("path", "")),
             }
+        elif net == "httpupgrade":
+            transport = {"type": "httpupgrade", "path": unquote(qs.get("path", "/"))}
+            if qs.get("host"):
+                transport["host"] = qs["host"]
+            outbound["transport"] = transport
         return outbound
 
+    # 4. Hysteria2
     if scheme in ("hy2", "hysteria2"):
         outbound = {
             "type": "hysteria2",
@@ -145,16 +213,17 @@ def parse_node_uri(node: str | dict) -> dict:
             "tls": {
                 "enabled": True,
                 "server_name": qs.get("sni") or host,
-                "insecure": qs.get("insecure", "0") in ("1", "true"),
+                "insecure": _is_truthy(qs.get("insecure") or qs.get("allowInsecure")),
             },
         }
         if qs.get("obfs") == "salamander" and qs.get("obfs-password"):
             outbound["obfs"] = {
                 "type": "salamander",
-                "password": qs["obfs-password"],
+                "password": unquote(qs["obfs-password"]),
             }
         return outbound
 
+    # 5. Trojan
     if scheme == "trojan":
         outbound = {
             "type": "trojan",
@@ -164,15 +233,23 @@ def parse_node_uri(node: str | dict) -> dict:
             "password": unquote(parsed.username or ""),
             "tls": {
                 "enabled": True,
-                "server_name": qs.get("sni") or host,
-                "insecure": qs.get("allowInsecure", "0") in ("1", "true"),
+                "server_name": qs.get("sni") or qs.get("host") or host,
+                "insecure": _is_truthy(qs.get("insecure") or qs.get("allowInsecure")),
             },
         }
-        if qs.get("type") == "ws":
+        if qs.get("fp"):
+            outbound["tls"]["utls"] = {"enabled": True, "fingerprint": qs["fp"]}
+
+        net = qs.get("type", "tcp").lower()
+        if net == "ws":
+            transport = {"type": "ws", "path": unquote(qs.get("path", "/"))}
+            if qs.get("host"):
+                transport["headers"] = {"Host": qs["host"]}
+            outbound["transport"] = transport
+        elif net == "grpc":
             outbound["transport"] = {
-                "type": "ws",
-                "path": qs.get("path", "/"),
-                "headers": {"Host": qs["host"]} if qs.get("host") else {},
+                "type": "grpc",
+                "service_name": unquote(qs.get("serviceName") or qs.get("path", "")),
             }
         return outbound
 
@@ -180,7 +257,7 @@ def parse_node_uri(node: str | dict) -> dict:
 
 
 class SingBoxProxy:
-    """为单个账号启动隔离的 sing-box 本地代理并做出口 IP 防泄漏校验"""
+    """为单个账号启动隔离的 sing-box 本地代理并执行出口 IP 防泄漏校验"""
 
     def __init__(self, node_config: str | dict, direct_ip: str, bin_path: str = "sing-box"):
         self.node_config = node_config
@@ -222,17 +299,29 @@ class SingBoxProxy:
             text=True,
         )
 
-        # 等待 sing-box 监听端口就绪
-        time.sleep(2.5)
-        if self.proc.poll() is not None:
-            err = self.proc.stderr.read() if self.proc.stderr else ""
-            raise RuntimeError(f"sing-box 启动失败: {err[:400]}")
+        # 轮询等待本地代理端口就绪
+        if not wait_for_port(self.port, timeout=8.0):
+            err = ""
+            if self.proc.poll() is not None and self.proc.stderr:
+                err = self.proc.stderr.read()[:400]
+            self.stop()
+            raise RuntimeError(f"sing-box 启动超时或失败: {err or '本地端口未监听'}")
 
-        # 强制校验代理出口 IP，防止直连泄漏
-        self.exit_ip = get_public_ip(proxy_url=self.http_proxy_url, timeout=20)
+        if self.proc.poll() is not None:
+            err = self.proc.stderr.read()[:400] if self.proc.stderr else ""
+            self.stop()
+            raise RuntimeError(f"sing-box 异常退出: {err}")
+
+        # 强制校验代理出口 IP，严禁直连泄漏
+        try:
+            self.exit_ip = get_public_ip(proxy_url=self.http_proxy_url, timeout=20)
+        except Exception as e:
+            self.stop()
+            raise RuntimeError(f"代理节点不可达: {e}") from e
+
         if self.exit_ip == self.direct_ip:
             self.stop()
-            raise RuntimeError("风控保护触发：代理出口 IP 与本机直连 IP 一致，已中止执行！")
+            raise RuntimeError("风控拦截：代理出口 IP 与 GitHub 本机直连 IP 一致，已中止！")
 
         return self.exit_ip
 
