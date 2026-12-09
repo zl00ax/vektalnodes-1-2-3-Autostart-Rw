@@ -1,6 +1,8 @@
 import base64
+import ipaddress
 import json
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -26,25 +28,105 @@ def wait_for_port(port: int, timeout: float = 8.0) -> bool:
     return False
 
 
-def get_public_ip(proxy_url: str | None = None, timeout: int = 18) -> str:
+def get_ip_subnet(ip: str) -> str:
+    """提取 IPv4 /24 网段或 IPv6 /48 前缀，用于防止多账号命中同网段关联"""
+    try:
+        addr = ipaddress.ip_address(ip.strip())
+        if isinstance(addr, ipaddress.IPv4Address):
+            return str(ipaddress.ip_network(f"{addr}/24", strict=False))
+        return str(ipaddress.ip_network(f"{addr}/48", strict=False))
+    except ValueError:
+        return ip.strip()
+
+
+def _extract_asn(org_str: str) -> str:
+    m = re.search(r"(AS\d+)", str(org_str or ""), re.IGNORECASE)
+    return m.group(1).upper() if m else ""
+
+
+def get_ip_info(proxy_url: str | None = None, timeout: int = 18) -> dict:
+    """
+    获取出口 IP 及其地理/时区/ASN 信息（均通过指定代理请求，避免直连泄漏）。
+    返回字段: ip, timezone, country, org, asn
+    """
     proxies = {"http": proxy_url, "https": proxy_url} if proxy_url else None
-    endpoints = [
-        "https://api.ipify.org?format=json",
-        "https://ipinfo.io/json",
-        "https://api.myip.com",
+    geo_endpoints = [
+        ("ipinfo", "https://ipinfo.io/json"),
+        ("ipapi_co", "https://ipapi.co/json/"),
+        ("ip_api", "http://ip-api.com/json/?fields=status,query,countryCode,timezone,as,org"),
     ]
     last_err = None
-    for url in endpoints:
+
+    for provider, url in geo_endpoints:
+        try:
+            resp = requests.get(
+                url,
+                proxies=proxies,
+                timeout=timeout,
+                headers={"Accept": "application/json"},
+            )
+            resp.raise_for_status()
+            data = resp.json()
+
+            if provider == "ipinfo" and data.get("ip"):
+                org = str(data.get("org") or "").strip()
+                return {
+                    "ip": str(data["ip"]).strip(),
+                    "timezone": str(data.get("timezone") or "").strip(),
+                    "country": str(data.get("country") or "").strip().upper(),
+                    "org": org,
+                    "asn": _extract_asn(org),
+                }
+            if provider == "ipapi_co" and data.get("ip"):
+                org = str(data.get("org") or "").strip()
+                asn = str(data.get("asn") or "").strip().upper() or _extract_asn(org)
+                return {
+                    "ip": str(data["ip"]).strip(),
+                    "timezone": str(data.get("timezone") or "").strip(),
+                    "country": str(data.get("country_code") or "").strip().upper(),
+                    "org": org,
+                    "asn": asn,
+                }
+            if provider == "ip_api" and data.get("status") == "success" and data.get("query"):
+                as_str = str(data.get("as") or "").strip()
+                org = str(data.get("org") or as_str).strip()
+                return {
+                    "ip": str(data["query"]).strip(),
+                    "timezone": str(data.get("timezone") or "").strip(),
+                    "country": str(data.get("countryCode") or "").strip().upper(),
+                    "org": org,
+                    "asn": _extract_asn(as_str or org),
+                }
+        except Exception as e:
+            last_err = e
+
+    # 降级：仅获取纯 IP
+    fallback_endpoints = [
+        "https://api.ipify.org?format=json",
+        "https://api.myip.com",
+    ]
+    for url in fallback_endpoints:
         try:
             resp = requests.get(url, proxies=proxies, timeout=timeout)
             resp.raise_for_status()
             data = resp.json()
             ip = data.get("ip")
             if ip:
-                return str(ip).strip()
+                return {
+                    "ip": str(ip).strip(),
+                    "timezone": "",
+                    "country": str(data.get("cc") or "").strip().upper(),
+                    "org": "",
+                    "asn": "",
+                }
         except Exception as e:
             last_err = e
+
     raise RuntimeError(f"无法获取出口 IP: {last_err}")
+
+
+def get_public_ip(proxy_url: str | None = None, timeout: int = 18) -> str:
+    return get_ip_info(proxy_url=proxy_url, timeout=timeout)["ip"]
 
 
 def _b64_decode(data: str) -> str:
@@ -267,6 +349,7 @@ class SingBoxProxy:
         self.proc: subprocess.Popen | None = None
         self.config_path: str | None = None
         self.exit_ip: str | None = None
+        self.ip_info: dict = {}
 
     @property
     def http_proxy_url(self) -> str:
@@ -312,9 +395,10 @@ class SingBoxProxy:
             self.stop()
             raise RuntimeError(f"sing-box 异常退出: {err}")
 
-        # 强制校验代理出口 IP，严禁直连泄漏
+        # 强制校验代理出口 IP 并获取时区/国家/ASN，严禁直连泄漏
         try:
-            self.exit_ip = get_public_ip(proxy_url=self.http_proxy_url, timeout=20)
+            self.ip_info = get_ip_info(proxy_url=self.http_proxy_url, timeout=20)
+            self.exit_ip = self.ip_info["ip"]
         except Exception as e:
             self.stop()
             raise RuntimeError(f"代理节点不可达: {e}") from e
