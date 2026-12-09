@@ -14,7 +14,7 @@ class CheckResult:
     account_name: str
     server_id: str
     exit_ip: str
-    status: str          # ONLINE / STARTED / FAILED
+    status: str          # ONLINE / STARTED / RENEWED / FAILED
     message: str
     screenshot_path: str | None = None
 
@@ -59,30 +59,55 @@ def _human_type(page: Page, locator, text: str):
         page.keyboard.type(ch, delay=random.randint(45, 130))
 
 
-def _find_start_button(page: Page):
+def _find_power_button(page: Page, action: str = "start"):
     """
     适配 VektalNodes (Pterodactyl + Blueprint 主题)：
-    优先匹配带文字/aria-label 的 Start 按钮；若为纯图标按钮，定位右上角 3 个电源按钮组中的第一个（绿色播放键）。
+    action="start"   -> 定位电源组第 1 个按钮（Start）
+    action="restart" -> 定位电源组第 2 个按钮（Restart）
     """
-    candidates = [
-        'button:has-text("Start")',
-        'button[aria-label*="Start" i]',
-        'button[title*="Start" i]',
-    ]
+    action = action.lower()
+    if action == "restart":
+        candidates = [
+            'button:text-is("Restart")',
+            'button[aria-label*="Restart" i]',
+            'button[title*="Restart" i]',
+            'button:has-text("Restart")',
+        ]
+        target_index = 1
+        attr_name = "data-vektal-restart-btn"
+    else:
+        candidates = [
+            'button:text-is("Start")',
+            'button[aria-label*="Start" i]',
+            'button[title*="Start" i]',
+            'button:has-text("Start")',
+        ]
+        target_index = 0
+        attr_name = "data-vektal-start-btn"
+
     for sel in candidates:
-        loc = page.locator(sel).first
-        if loc.count() > 0:
+        locs = page.locator(sel)
+        count = locs.count()
+        for i in range(count):
+            loc = locs.nth(i)
             try:
-                if loc.is_visible():
-                    return loc
+                if not loc.is_visible():
+                    continue
+                # 防止 :has-text("Start") 误匹配到 Restart 按钮
+                if action == "start":
+                    txt = (loc.inner_text() or "").strip().lower()
+                    aria = (loc.get_attribute("aria-label") or "").strip().lower()
+                    if "restart" in txt or "restart" in aria:
+                        continue
+                return loc
             except Exception:
                 pass
 
     # Blueprint 纯图标电源按钮组兜底：寻找页面右上方包含 3 个按钮（绿 Start / 黄 Restart / 红 Stop）的容器
     js_find = """
-    () => {
-      document.querySelectorAll('[data-vektal-start-btn]').forEach(el => {
-        el.removeAttribute('data-vektal-start-btn');
+    ({ targetIndex, attrName }) => {
+      document.querySelectorAll(`[${attrName}]`).forEach(el => {
+        el.removeAttribute(attrName);
       });
       const buttons = Array.from(document.querySelectorAll('button'));
       const minLeft = window.innerWidth * 0.45;
@@ -92,10 +117,10 @@ def _find_start_button(page: Page):
         const parent = btn.parentElement;
         if (!parent) continue;
         const siblings = Array.from(parent.children).filter(el => el.tagName === 'BUTTON');
-        if (siblings.length === 3 && siblings[0] === btn) {
+        if (siblings.length === 3 && siblings[targetIndex] === btn) {
           const rect = btn.getBoundingClientRect();
           if (rect.width > 20 && rect.height > 20 && rect.top > 40 && rect.top < 500 && rect.left > minLeft) {
-            btn.setAttribute('data-vektal-start-btn', 'true');
+            btn.setAttribute(attrName, 'true');
             return true;
           }
         }
@@ -113,8 +138,8 @@ def _find_start_button(page: Page):
             const r = b.getBoundingClientRect();
             return r.width > 20 && r.height > 20;
           });
-          if (groupBtns.length === 3 && groupBtns[0] === btn) {
-            btn.setAttribute('data-vektal-start-btn', 'true');
+          if (groupBtns.length === 3 && groupBtns[targetIndex] === btn) {
+            btn.setAttribute(attrName, 'true');
             return true;
           }
           container = container.parentElement;
@@ -123,9 +148,126 @@ def _find_start_button(page: Page):
       return false;
     }
     """
-    if page.evaluate(js_find):
-        return page.locator('button[data-vektal-start-btn="true"]').first
+    if page.evaluate(js_find, {"targetIndex": target_index, "attrName": attr_name}):
+        return page.locator(f'button[{attr_name}="true"]').first
     return None
+
+
+def _find_start_button(page: Page):
+    return _find_power_button(page, "start")
+
+
+def _find_restart_button(page: Page):
+    return _find_power_button(page, "restart")
+
+
+def _is_server_suspended(page: Page, name: str, verbose: bool = True) -> bool:
+    """检测服务器是否处于 Suspended（暂停/锁定）状态"""
+    try:
+        body_text = page.locator("body").inner_text()
+    except Exception:
+        body_text = ""
+
+    suspended_patterns = [
+        r"Server\s+Suspended",
+        r"SERVER\s+LOCKED",
+        r"48-hour\s+active\s+cycle\s+ended",
+        r"currently\s+suspended",
+        r"Renew\s+Server\s+Now\s*-\s*FREE",
+    ]
+    matched = [p for p in suspended_patterns if re.search(p, body_text, re.IGNORECASE)]
+    if matched:
+        if verbose:
+            log(name, f"检测到服务器处于 Suspended 状态 | 匹配特征={matched}")
+        return True
+    return False
+
+
+def _find_renew_button(page: Page):
+    """在 Suspended 页面查找免费续期按钮 (Renew Server Now - FREE)"""
+    candidates = [
+        'button:has-text("Renew Server Now")',
+        'a:has-text("Renew Server Now")',
+        '[role="button"]:has-text("Renew Server Now")',
+        'button:has-text("Renew Server")',
+        'a:has-text("Renew Server")',
+        'button:has-text("Renew")',
+        'a:has-text("Renew")',
+    ]
+    for sel in candidates:
+        locs = page.locator(sel)
+        count = locs.count()
+        for i in range(count):
+            loc = locs.nth(i)
+            try:
+                if loc.is_visible():
+                    return loc
+            except Exception:
+                pass
+    return None
+
+
+def _renew_suspended_server(page: Page, srv_id: str, name: str) -> bool:
+    """自动点击 Renew 按钮续期，并验证是否已解除 Suspended 状态"""
+    renew_btn = _find_renew_button(page)
+    if renew_btn is None:
+        log(name, f"服务器 {srv_id} 处于 Suspended，但未找到可点击的 Renew 按钮")
+        return False
+
+    log(name, f"服务器 {srv_id} 处于 Suspended，正在点击 Renew 按钮续期...")
+    try:
+        renew_btn.scroll_into_view_if_needed()
+    except Exception:
+        pass
+    human_sleep(0.6, 1.4)
+    renew_btn.click()
+
+    # 兼容可能出现的二次确认弹窗
+    human_sleep(2.5, 4.0)
+    confirm_selectors = [
+        'button:text-is("Confirm")',
+        'button:has-text("Confirm")',
+        'button:has-text("Yes, renew")',
+        'button:has-text("Restore Server")',
+    ]
+    for sel in confirm_selectors:
+        confirm_btn = page.locator(sel).first
+        if confirm_btn.count() > 0:
+            try:
+                if confirm_btn.is_visible() and not confirm_btn.is_disabled():
+                    log(name, f"检测到续期确认弹窗，点击确认按钮 ({sel})...")
+                    confirm_btn.click()
+                    human_sleep(2.5, 4.0)
+                    break
+            except Exception:
+                pass
+
+    _safe_wait_networkidle(page, timeout=15000)
+    human_sleep(3.5, 5.5)
+
+    # 若点击续期后跳转到其他页面，重新回到当前服务器控制台
+    if srv_id not in page.url:
+        log(name, f"续期后页面跳转至 {page.url}，正在返回服务器控制台 {srv_id} ...")
+        page.goto(f"{PANEL_BASE}/server/{srv_id}", wait_until="domcontentloaded")
+        _safe_wait_networkidle(page, timeout=15000)
+        human_sleep(3.0, 5.0)
+
+    if not _is_server_suspended(page, name, verbose=False):
+        log(name, f"服务器 {srv_id} 已成功解除 Suspended 状态")
+        return True
+
+    # 兜底刷新一次页面，防止前端 SPA 状态未自动刷新
+    log(name, f"页面仍显示 Suspended，刷新控制台核验续期结果...")
+    page.reload(wait_until="domcontentloaded")
+    _safe_wait_networkidle(page, timeout=15000)
+    human_sleep(4.0, 6.0)
+
+    if not _is_server_suspended(page, name, verbose=False):
+        log(name, f"刷新后确认服务器 {srv_id} 已解除 Suspended 状态")
+        return True
+
+    log(name, f"服务器 {srv_id} 点击 Renew 后仍处于 Suspended 状态，续期失败")
+    return False
 
 
 def _is_server_offline(page: Page, start_btn, name: str) -> bool:
@@ -147,6 +289,80 @@ def _is_server_offline(page: Page, start_btn, name: str) -> bool:
 
     log(name, f"状态判定 | 未找到Start按钮 | uptime_offline={uptime_offline} | has_offline={has_offline_word}")
     return uptime_offline
+
+
+def _restart_or_start_after_renew(
+    page: Page,
+    name: str,
+    srv_id: str,
+    exit_ip: str,
+    safe_name: str,
+    screenshot_dir: str,
+) -> CheckResult:
+    """续期成功后等待控制台同步，并自动启动或重启服务器"""
+    log(name, f"服务器 {srv_id} 续期完成，等待 10 秒同步 WebSocket 实时状态...")
+    human_sleep(9.0, 12.0)
+
+    for attempt in range(2):
+        start_btn = _find_start_button(page)
+        restart_btn = _find_restart_button(page)
+        offline = _is_server_offline(page, start_btn, name)
+
+        start_clickable = False
+        restart_clickable = False
+        try:
+            start_clickable = start_btn is not None and not start_btn.is_disabled()
+        except Exception:
+            pass
+        try:
+            restart_clickable = restart_btn is not None and not restart_btn.is_disabled()
+        except Exception:
+            pass
+
+        # 离线优先点 Start 开机；在线则点 Restart 重启
+        if offline and start_clickable:
+            log(name, f"续期后服务器 {srv_id} 处于 Offline，点击 Start 启动服务器...")
+            start_btn.click()
+            human_sleep(12.0, 16.0)
+            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_started.png")
+            page.screenshot(path=shot, full_page=False)
+            return CheckResult(
+                name, srv_id, exit_ip, "RENEWED", "检测到 Suspended，已自动续期并点击 Start 启动服务器", shot
+            )
+
+        if restart_clickable:
+            log(name, f"续期后点击 Restart 重启服务器 {srv_id}...")
+            restart_btn.click()
+            human_sleep(12.0, 16.0)
+            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_restarted.png")
+            page.screenshot(path=shot, full_page=False)
+            return CheckResult(
+                name, srv_id, exit_ip, "RENEWED", "检测到 Suspended，已自动续期并点击 Restart 重启服务器", shot
+            )
+
+        if start_clickable:
+            log(name, f"续期后点击 Start 启动服务器 {srv_id}...")
+            start_btn.click()
+            human_sleep(12.0, 16.0)
+            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_started.png")
+            page.screenshot(path=shot, full_page=False)
+            return CheckResult(
+                name, srv_id, exit_ip, "RENEWED", "检测到 Suspended，已自动续期并点击 Start 启动服务器", shot
+            )
+
+        if attempt == 0:
+            log(name, f"续期后电源按钮暂不可用（可能正在初始化/启动中），等待 8 秒后重试...")
+            human_sleep(7.0, 9.0)
+
+    shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renewed_post_check.png")
+    page.screenshot(path=shot, full_page=False)
+    if offline:
+        return CheckResult(
+            name, srv_id, exit_ip, "FAILED", "检测到 Suspended 且已自动续期，但未找到可点击的 Start/Restart 按钮", shot
+        )
+    return CheckResult(
+        name, srv_id, exit_ip, "RENEWED", "检测到 Suspended，已自动续期（服务器已自动开机或正在启动中）", shot
+    )
 
 
 def run_account_check(
@@ -283,33 +499,50 @@ def run_account_check(
                 log(name, f"已进入 {page.url}，等待 10 秒同步 WebSocket 实时状态...")
                 human_sleep(9.0, 12.0)
 
-                start_btn = _find_start_button(page)
-                offline = _is_server_offline(page, start_btn, name)
-
-                if offline:
-                    if start_btn is not None and not start_btn.is_disabled():
-                        log(name, f"服务器 {srv_id} 处于 Offline，点击 Start 按钮开机...")
-                        start_btn.click()
-                        human_sleep(12.0, 16.0)
-                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_started.png")
-                        page.screenshot(path=shot, full_page=False)
+                # 新增：优先检测是否处于 Suspended 状态，自动续期并在续期后重启/启动
+                if _is_server_suspended(page, name):
+                    renewed = _renew_suspended_server(page, srv_id, name)
+                    if renewed:
                         results.append(
-                            CheckResult(name, srv_id, exit_ip, "STARTED", "检测到 Offline，已点击 Start 开机", shot)
+                            _restart_or_start_after_renew(
+                                page, name, srv_id, exit_ip, safe_name, screenshot_dir
+                            )
                         )
                     else:
-                        log(name, f"服务器 {srv_id} 处于 Offline，但未找到可点击的 Start 按钮")
-                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_btn_missing.png")
+                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_renew_failed.png")
                         page.screenshot(path=shot, full_page=False)
                         results.append(
-                            CheckResult(name, srv_id, exit_ip, "FAILED", "检测到 Offline，但未找到可点击的 Start 按钮", shot)
+                            CheckResult(name, srv_id, exit_ip, "FAILED", "检测到 Suspended，但自动续期失败", shot)
                         )
                 else:
-                    log(name, f"服务器 {srv_id} 运行正常 (ONLINE)，无需操作")
-                    shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_online.png")
-                    page.screenshot(path=shot, full_page=False)
-                    results.append(
-                        CheckResult(name, srv_id, exit_ip, "ONLINE", "服务器运行正常，无需操作", shot)
-                    )
+                    # 保持原有检测与开机逻辑不变
+                    start_btn = _find_start_button(page)
+                    offline = _is_server_offline(page, start_btn, name)
+
+                    if offline:
+                        if start_btn is not None and not start_btn.is_disabled():
+                            log(name, f"服务器 {srv_id} 处于 Offline，点击 Start 按钮开机...")
+                            start_btn.click()
+                            human_sleep(12.0, 16.0)
+                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_started.png")
+                            page.screenshot(path=shot, full_page=False)
+                            results.append(
+                                CheckResult(name, srv_id, exit_ip, "STARTED", "检测到 Offline，已点击 Start 开机", shot)
+                            )
+                        else:
+                            log(name, f"服务器 {srv_id} 处于 Offline，但未找到可点击的 Start 按钮")
+                            shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_btn_missing.png")
+                            page.screenshot(path=shot, full_page=False)
+                            results.append(
+                                CheckResult(name, srv_id, exit_ip, "FAILED", "检测到 Offline，但未找到可点击的 Start 按钮", shot)
+                            )
+                    else:
+                        log(name, f"服务器 {srv_id} 运行正常 (ONLINE)，无需操作")
+                        shot = os.path.join(screenshot_dir, f"{safe_name}_{srv_id}_online.png")
+                        page.screenshot(path=shot, full_page=False)
+                        results.append(
+                            CheckResult(name, srv_id, exit_ip, "ONLINE", "服务器运行正常，无需操作", shot)
+                        )
 
                 if len(server_hrefs) > 1:
                     page.goto(PANEL_BASE, wait_until="domcontentloaded")
